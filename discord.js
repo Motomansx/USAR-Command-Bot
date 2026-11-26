@@ -18,6 +18,7 @@ const LOG_CHANNEL_ID = '1548155269001904229';
 const XP_LOG_CHANNEL_ID = '1548166411266822144';
 
 // ───────── Game bridge (Discord → Roblox via Open Cloud MessagingService) ─────────
+
 const UNIVERSE_ID = process.env.ROBLOX_UNIVERSE_ID || '10771131857';
 const API_KEY = process.env.ROBLOX_OPEN_CLOUD_KEY;
 const TOPIC = 'DiscordBridge'; // must match the topic in DiscordBridgeService
@@ -70,19 +71,57 @@ const STYLE = {
     restart:      { title: '🔄 Server Restart Triggered', color: 0x9B59B6 },
 };
 
+// ───────── Open Cloud transport ─────────
+// Retrying is safe for both calls we make:
+//   • queue write  — entryKey is a fresh UUID, so a retry stores the same payload again
+//   • live publish — DiscordBridgeService dedupes by `id` (its `handled` table)
+
+const RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function postJson(url, body, { headers = {}, tries = 3 } = {}) {
+    let lastError;
+
+    for (let attempt = 1; attempt <= tries; attempt++) {
+        let res;
+        try {
+            res = await fetch(url, {
+                method: 'POST',
+                headers: { 'x-api-key': API_KEY, 'Content-Type': 'application/json', ...headers },
+                body,
+            });
+        } catch (err) {
+            lastError = new Error(`Network error: ${err.message}`);
+            lastError.status = 0;
+            if (attempt === tries) break;
+            await sleep(400 * attempt);
+            continue;
+        }
+
+        if (res.ok) return res;
+
+        const detail = (await res.text().catch(() => '')).slice(0, 300);
+        lastError = new Error(`Roblox API ${res.status}: ${detail || res.statusText}`);
+        lastError.status = res.status;
+        lastError.detail = detail;
+
+        if (!RETRY_STATUSES.has(res.status) || attempt === tries) break;
+
+        const retryAfter = Number(res.headers.get('retry-after'));
+        await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * attempt);
+    }
+
+    throw lastError;
+}
+
 async function publish(payload) {
     const message = JSON.stringify(payload);
     if (Buffer.byteLength(message) > 950) throw new Error('Command too large for MessagingService (1 KB limit).');
 
-    const res = await fetch(
+    await postJson(
         `https://apis.roblox.com/messaging-service/v1/universes/${UNIVERSE_ID}/topics/${TOPIC}`,
-        {
-            method: 'POST',
-            headers: { 'x-api-key': API_KEY, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message }),
-        }
+        JSON.stringify({ message })
     );
-    if (!res.ok) throw new Error(`Roblox API ${res.status}: ${(await res.text()).slice(0, 200)}`);
 }
 
 // Commands that must still apply when no server is online are also saved to a DataStore queue.
@@ -96,12 +135,19 @@ async function queueCommand(payload) {
     const url = `https://apis.roblox.com/datastores/v1/universes/${UNIVERSE_ID}/standard-datastores/datastore/entries/entry`
         + `?datastoreName=${QUEUE_STORE}&entryKey=${encodeURIComponent(payload.id)}`;
 
-    const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'x-api-key': API_KEY, 'content-type': 'application/json', 'content-md5': md5 },
-        body,
-    });
-    if (!res.ok) throw new Error(`Queue write ${res.status}: ${(await res.text()).slice(0, 160)}`);
+    await postJson(url, body, { headers: { 'content-md5': md5 } });
+}
+
+// Turns the real HTTP status into a one-line cause, instead of always blaming permissions.
+function describeQueueFailure(err) {
+    switch (err && err.status) {
+        case 401: return 'API key rejected (bad key or IP allowlist)';
+        case 403: return 'API key lacks the Data Stores write permission';
+        case 404: return `Data Store API unreachable for universe ${UNIVERSE_ID}`;
+        case 409: return 'queue entry already exists';
+        case 429: return 'Roblox rate limit — try again in a moment';
+        default: return (err && err.message) || 'unknown error';
+    }
 }
 
 async function handleGameCommand(interaction, { logChannel } = {}) {
@@ -162,6 +208,7 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
         }
 
         if (reason) embed.addFields({ name: 'Reason', value: reason, inline: false });
+
         let queued = false;
         let queueError = null;
         if (QUEUEABLE.has(action)) {
@@ -170,27 +217,42 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
                 queued = true;
                 payload.q = true;            // tells live servers this command is also in the queue
             } catch (e) {
-                queueError = e.message;
-                console.error('[Game Bridge] queue write failed:', e.message);
+                queueError = e;
+                console.error(`[Game Bridge] queue write failed (${e.status ?? 'n/a'}): ${e.message}`);
             }
         }
 
-        let live = true;
+        let live = false;
         let liveError = null;
         try {
             await publish(payload);
+            live = true;
         } catch (e) {
-            live = false;
-            liveError = e.message;
+            liveError = e;
+            console.error(`[Game Bridge] live publish failed (${e.status ?? 'n/a'}): ${e.message}`);
         }
 
-        if (!queued && !live) throw new Error(liveError || queueError || 'Delivery failed.');
+        if (!queued && !live) {
+            throw new Error(
+                `Live: ${(liveError && liveError.message) || 'n/a'} | `
+                + `Queue: ${queueError ? describeQueueFailure(queueError) : 'n/a'}`
+            );
+        }
 
         let footer;
-        if (!QUEUEABLE.has(action)) footer = 'Sent to live servers — executes within a few seconds';
-        else if (queued && live) footer = 'Sent live + queued — applies next server start if none is online';
-        else if (queued) footer = 'No live delivery — queued, applies when a server starts';
-        else footer = 'Sent live only — NOT queued (API key needs Data Store write access)';
+        if (!QUEUEABLE.has(action)) {
+            footer = action === 'kick'
+                ? 'Sent live — kicks now if the player is in a running server'
+                : 'Sent to live servers — executes within a few seconds';
+        } else if (queued && live) {
+            footer = 'Sent live + queued — applies at the next server start if nobody is online';
+        } else if (queued) {
+            footer = 'No live delivery — queued, applies when a server starts';
+        } else if (live) {
+            footer = `Sent live only — not queued: ${describeQueueFailure(queueError)}`;
+        } else {
+            footer = 'Not delivered';
+        }
         embed.setFooter({ text: footer });
 
         await interaction.editReply({ embeds: [embed] });
@@ -265,14 +327,14 @@ client.once('clientReady', async () => {
     } catch (err) {
         console.error('[USAR Command] Database setup error:', err);
     }
-    
+
     const commands = [
         new SlashCommandBuilder()
             .setName('setrank')
             .setDescription('Set the rank of a user in the group')
-            .addStringOption(option => 
+            .addStringOption(option =>
                 option.setName('user').setDescription('Roblox Username or User ID').setRequired(true))
-            .addStringOption(option => 
+            .addStringOption(option =>
                 option.setName('rank')
                     .setDescription('Select group rank from dropdown')
                     .setRequired(true)
@@ -292,7 +354,7 @@ client.once('clientReady', async () => {
         new SlashCommandBuilder()
             .setName('xp')
             .setDescription('View user XP profile')
-            .addUserOption(option => 
+            .addUserOption(option =>
                 option.setName('user').setDescription('Discord user to check').setRequired(false)),
         new SlashCommandBuilder()
             .setName('xpranks')
@@ -310,7 +372,7 @@ client.once('clientReady', async () => {
             .addStringOption(option => option.setName('time').setDescription('Time').setRequired(true))
             .addStringOption(option => option.setName('notes').setDescription('Additional notes').setRequired(true))
             .addStringOption(option => option.setName('reason').setDescription('Reason for discharge').setRequired(true))
-            .addStringOption(option => 
+            .addStringOption(option =>
                 option.setName('type')
                     .setDescription('Select discharge type')
                     .setRequired(true)
@@ -323,7 +385,7 @@ client.once('clientReady', async () => {
             .setName('updatedischarge')
             .setDescription('Update an existing discharge record type or reason')
             .addIntegerOption(option => option.setName('record_id').setDescription('The Discharge Record ID number').setRequired(true))
-            .addStringOption(option => 
+            .addStringOption(option =>
                 option.setName('type')
                     .setDescription('New discharge type choice')
                     .setRequired(true)
@@ -347,7 +409,7 @@ client.once('clientReady', async () => {
             .addStringOption(option => option.setName('user').setDescription('Roblox Username or User ID').setRequired(true))
             .addUserOption(option => option.setName('discord').setDescription('Discord user').setRequired(true))
             .addStringOption(option => option.setName('award').setDescription('Award Name (e.g. Combat Action Badge)').setRequired(true))
-            .addStringOption(option => 
+            .addStringOption(option =>
                 option.setName('category')
                     .setDescription('Award Category Tab')
                     .setRequired(true)
@@ -368,14 +430,14 @@ client.once('clientReady', async () => {
         new SlashCommandBuilder()
             .setName('background')
             .setDescription('Run a full background screening check on a member')
-            .addStringOption(option => 
+            .addStringOption(option =>
                 option.setName('user').setDescription('Roblox Username or User ID').setRequired(true))
-            .addUserOption(option => 
+            .addUserOption(option =>
                 option.setName('discord').setDescription('Discord user to cross-reference').setRequired(true)),
         new SlashCommandBuilder()
             .setName('auditlogs')
             .setDescription('View recent Roblox group audit logs')
-            .addIntegerOption(option => 
+            .addIntegerOption(option =>
                 option.setName('limit').setDescription('Number of logs to fetch (default 10, max 50)').setRequired(false)),
         new SlashCommandBuilder()
             .setName('botaccount')
@@ -383,7 +445,7 @@ client.once('clientReady', async () => {
         new SlashCommandBuilder()
             .setName('setnickname')
             .setDescription('Changes the bot nickname in this server')
-            .addStringOption(option => 
+            .addStringOption(option =>
                 option.setName('name').setDescription('New nickname for the bot').setRequired(true)),
         gameCommand
     ].map(command => command.toJSON());
@@ -512,7 +574,7 @@ client.on('interactionCreate', async interaction => {
                 const filtered = roles
                     .filter(role => role.name.toLowerCase().includes(focusedValue))
                     .slice(0, 25);
-                
+
                 await interaction.respond(
                     filtered.map(role => ({ name: role.name, value: role.rank.toString() }))
                 );
@@ -687,7 +749,7 @@ client.on('interactionCreate', async interaction => {
             }
 
             let description = `Showing the last **${logs.length}** audit log entries:\n\n`;
-            
+
             for (const log of logs) {
                 const actorName = log.actor?.user?.username || log.agent?.username || 'Unknown User';
                 const actionType = log.actionType || log.type || 'Unknown Action';
@@ -854,13 +916,13 @@ client.on('interactionCreate', async interaction => {
         await interaction.deferReply();
         const userInput = interaction.options.getString('user');
         const rankValue = parseInt(interaction.options.getString('rank'), 10);
-        
+
         try {
             const robloxUserId = await resolveRobloxId(userInput);
             const targetUsername = await noblox.getUsernameFromId(robloxUserId);
             const headshotThumb = await noblox.getPlayerThumbnail(robloxUserId, '420x420', 'png', false, 'Headshot');
             const thumbUrl = headshotThumb[0]?.imageUrl || null;
-            
+
             const roles = await noblox.getRoles(GROUP_ID);
             const targetRole = roles.find(r => r.rank === rankValue);
             const rankName = targetRole ? targetRole.name : `Rank ${rankValue}`;
@@ -902,7 +964,7 @@ client.on('interactionCreate', async interaction => {
             const query = `
                 INSERT INTO user_xp (discord_id, roblox_id, xp)
                 VALUES ($1, $2, $3)
-                ON CONFLICT (discord_id) 
+                ON CONFLICT (discord_id)
                 DO UPDATE SET xp = user_xp.xp + $3, roblox_id = $2
                 RETURNING xp;
             `;
@@ -912,7 +974,7 @@ client.on('interactionCreate', async interaction => {
 
             let rankPromotionText = '';
             let promotedRankName = null;
-            
+
             const rankCheck = await pool.query('SELECT rank_value FROM xp_ranks WHERE min_xp <= $1 ORDER BY min_xp DESC LIMIT 1', [newTotalXp]);
             if (rankCheck.rows.length > 0) {
                 const targetRankVal = rankCheck.rows[0].rank_value;
@@ -989,7 +1051,7 @@ client.on('interactionCreate', async interaction => {
             const query = `
                 INSERT INTO user_xp (discord_id, roblox_id, xp)
                 VALUES ($1, $2, 0)
-                ON CONFLICT (discord_id) 
+                ON CONFLICT (discord_id)
                 DO UPDATE SET xp = GREATEST(0, user_xp.xp - $3), roblox_id = $2
                 RETURNING xp;
             `;
@@ -1037,7 +1099,7 @@ client.on('interactionCreate', async interaction => {
 
     if (commandName === 'xp') {
         const targetUser = interaction.options.getUser('user') || interaction.user;
-        
+
         try {
             const result = await pool.query('SELECT xp, roblox_id FROM user_xp WHERE discord_id = $1', [targetUser.id]);
             const userData = result.rows[0];
@@ -1144,7 +1206,7 @@ client.on('interactionCreate', async interaction => {
         try {
             const robloxUserId = await resolveRobloxId(userInput);
             const targetUsername = await noblox.getUsernameFromId(robloxUserId);
-            
+
             const playerInfo = await noblox.getPlayerInfo(robloxUserId).catch(() => null);
             const joinDate = playerInfo?.joinDate ? new Date(playerInfo.joinDate) : null;
             const robloxAgeDays = joinDate ? Math.floor((Date.now() - joinDate.getTime()) / (1000 * 60 * 60 * 24)) : 'Unknown';
@@ -1152,7 +1214,7 @@ client.on('interactionCreate', async interaction => {
             const headshotThumb = await noblox.getPlayerThumbnail(robloxUserId, '420x420', 'png', false, 'Headshot');
             const thumbUrl = headshotThumb[0]?.imageUrl || null;
             const currentRankInGroup = await noblox.getRankNameInGroup(GROUP_ID, robloxUserId);
-            
+
             const pastUsernames = playerInfo?.oldNames ? playerInfo.oldNames : [];
 
             let badgeCount = 0;
@@ -1165,7 +1227,7 @@ client.on('interactionCreate', async interaction => {
                     const url = `https://badges.roblox.com/v1/users/${robloxUserId}/badges?limit=100&sortOrder=Asc${cursor ? `&cursor=${cursor}` : ''}`;
                     const response = await fetch(url, { headers });
                     const data = await response.json();
-                    
+
                     if (data && Array.isArray(data.data)) {
                         badgeCount += data.data.length;
                         cursor = data.nextPageCursor;
@@ -1186,10 +1248,10 @@ client.on('interactionCreate', async interaction => {
             const userXp = dbResult.rows.length > 0 ? dbResult.rows[0].xp : 0;
 
             const dischargeQuery = await pool.query(
-                'SELECT * FROM discharges WHERE discord_id = $1 OR LOWER(roblox_username) = LOWER($2)', 
+                'SELECT * FROM discharges WHERE discord_id = $1 OR LOWER(roblox_username) = LOWER($2)',
                 [targetDiscord.id, targetUsername]
             );
-            
+
             let dischargeSection = '• **Discharge Records:** None found 🟢';
             if (dischargeQuery.rows.length > 0) {
                 let recordsText = '';
