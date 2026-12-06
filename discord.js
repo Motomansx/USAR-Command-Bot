@@ -10,7 +10,7 @@ const pool = new Pool({
 });
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
-const GROUP_ID = 338694123;
+const GROUP_ID = 34395815;
 const OWNER_DISCORD_ID = '1192582006639448185';
 const MAIN_GUILD_ID = '1518101681072508949';
 const HQ_GUILD_ID = '1543638529735786687';
