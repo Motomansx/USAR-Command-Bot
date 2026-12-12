@@ -19,7 +19,7 @@ const XP_LOG_CHANNEL_ID = '1548166411266822144';
 
 // ───────── Game bridge (Discord → Roblox via Open Cloud MessagingService) ─────────
 
-const UNIVERSE_ID = process.env.ROBLOX_UNIVERSE_ID || '10771131857';
+const UNIVERSE_ID = process.env.ROBLOX_UNIVERSE_ID || '10785049264';
 const API_KEY = process.env.ROBLOX_OPEN_CLOUD_KEY;
 const TOPIC = 'DiscordBridge'; // must match the topic in DiscordBridgeService
 
@@ -54,6 +54,10 @@ const gameCommand = new SlashCommandBuilder()
     .addSubcommand(s => s.setName('kick').setDescription('Kick a player from whatever server they\'re in')
         .addStringOption(userOpt)
         .addStringOption(reasonOpt()))
+    .addSubcommand(s => s.setName('fling').setDescription('Fling a player across the map')
+        .addStringOption(userOpt)
+        .addIntegerOption(o => o.setName('power').setDescription('Strength 10-1000 (default 150)')
+            .setMinValue(10).setMaxValue(1000)))
     .addSubcommand(s => s.setName('restart').setDescription('Restart game servers (players get a countdown, then rejoin)')
         .addIntegerOption(o => o.setName('delay').setDescription('Seconds of warning (0-300, default 30)')
             .setMinValue(0).setMaxValue(300))
@@ -68,6 +72,7 @@ const STYLE = {
     warrant:      { title: '🚨 Warrant Issued',          color: 0xE67E22 },
     clearwarrant: { title: '📄 Warrant Cleared',         color: 0x3498DB },
     kick:         { title: '👢 Player Kicked',           color: 0xF1C40F },
+    fling:        { title: '💫 Player Flung',            color: 0x1ABC9C },
     restart:      { title: '🔄 Server Restart Triggered', color: 0x9B59B6 },
 };
 
@@ -205,6 +210,12 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
                 }
                 embed.addFields({ name: 'Duration', value: duration ? duration.toUpperCase() : 'Permanent', inline: true });
             }
+
+            if (action === 'fling') {
+                const power = interaction.options.getInteger('power') ?? 150;
+                payload.power = power;
+                embed.addFields({ name: 'Power', value: `${power}`, inline: true });
+            }
         }
 
         if (reason) embed.addFields({ name: 'Reason', value: reason, inline: false });
@@ -241,8 +252,8 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
 
         let footer;
         if (!QUEUEABLE.has(action)) {
-            footer = action === 'kick'
-                ? 'Sent live — kicks now if the player is in a running server'
+            footer = (action === 'kick' || action === 'fling')
+                ? 'Sent live — applies now if the player is in a running server'
                 : 'Sent to live servers — executes within a few seconds';
         } else if (queued && live) {
             footer = 'Sent live + queued — applies at the next server start if nobody is online';
