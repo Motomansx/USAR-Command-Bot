@@ -12,10 +12,22 @@ const pool = new Pool({
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 const GROUP_ID = 34395815;
 const OWNER_DISCORD_ID = '1192582006639448185';
+const SETRANK_ROLE_ID = '1582783022846050314';
 const MAIN_GUILD_ID = '1518101681072508949';
 const HQ_GUILD_ID = '1543638529735786687';
 const LOG_CHANNEL_ID = '1548155269001904229';
 const XP_LOG_CHANNEL_ID = '1548166411266822144';
+
+async function canUseSetRank(interaction) {
+    if (interaction.user.id === OWNER_DISCORD_ID) return true;
+    if (!interaction.guild) return false;
+
+    const member = interaction.member?.roles?.cache
+        ? interaction.member
+        : await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+
+    return Boolean(member?.roles?.cache?.has(SETRANK_ROLE_ID));
+}
 
 // ───────── Game bridge (Discord → Roblox via Open Cloud MessagingService) ─────────
 
@@ -579,6 +591,9 @@ async function updateAwardBoard(guild) {
 client.on('interactionCreate', async interaction => {
     if (interaction.isAutocomplete()) {
         if (interaction.commandName === 'setrank') {
+            if (!(await canUseSetRank(interaction))) {
+                return interaction.respond([]).catch(() => {});
+            }
             const focusedValue = interaction.options.getFocused().toLowerCase();
             try {
                 const roles = await noblox.getRoles(GROUP_ID);
@@ -598,11 +613,15 @@ client.on('interactionCreate', async interaction => {
 
     if (!interaction.isChatInputCommand()) return;
 
-    if (interaction.user.id !== OWNER_DISCORD_ID) {
+    const { commandName } = interaction;
+
+    if (commandName === 'setrank') {
+        if (!(await canUseSetRank(interaction))) {
+            return interaction.reply({ content: `🤷‍♂️`, flags: MessageFlags.Ephemeral });
+        }
+    } else if (interaction.user.id !== OWNER_DISCORD_ID) {
         return interaction.reply({ content: `🤷‍♂️`, flags: MessageFlags.Ephemeral });
     }
-
-    const { commandName } = interaction;
 
     if (commandName === 'game') {
         const logChannel = interaction.guildId === MAIN_GUILD_ID
