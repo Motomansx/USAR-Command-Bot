@@ -194,7 +194,11 @@ const q = (store, key) => `?datastoreName=${encodeURIComponent(store)}&entryKey=
 async function dsGet(store, key) {
     const res = await dsRequest('GET', `/entries/entry${q(store, key)}`);
     if (res.status === 404) return { value: null, version: null };
-    return { value: await res.json(), version: res.headers.get('roblox-entry-version') };
+    const raw = await res.text();
+    let value = null;
+    try { value = raw ? JSON.parse(raw) : null; } catch { value = null; }
+    if (typeof value === 'string') { try { value = JSON.parse(value); } catch { /* plain string value */ } }
+    return { value, version: res.headers.get('roblox-entry-version') };
 }
 
 async function dsSet(store, key, value, matchVersion) {
@@ -351,8 +355,10 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
                     dbOk = true;
                 }
             } catch (e) {
-                console.error(`[Game Bridge] warrant database write failed (${e.status ?? 'n/a'}): ${e.message}`);
-                savedToDb = `Warrant database not updated: ${describeQueueFailure(e)}`;
+                // full stack in the console so we can see exactly which call failed
+                console.error('[Game Bridge] warrant database write failed:', e && e.stack ? e.stack : e);
+                savedToDb = `Warrant database not updated: ${describeQueueFailure(e)}`
+                    + (e && !e.status && e.name ? ` (${e.name} in ${(String(e.stack || '').split('\n')[1] || '').trim().slice(0, 120)})` : '');
             }
             embed.addFields({ name: 'Database', value: savedToDb, inline: false });
         }
