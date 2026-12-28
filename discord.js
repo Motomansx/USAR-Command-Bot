@@ -242,9 +242,22 @@ async function dsUpdate(store, key, transform, tries = 4) {
 const WARRANT_STORE = 'MPC_Warrants_v1';
 const WARRANT_KEY = 'Active';
 
+// The game stores the warrant list as a Lua table. An EMPTY Lua table comes back from Roblox as a JSON array ([]),
+// and setting list["2628388452"] on an array makes it billions long (that was the "Invalid string length" crash).
+// Always work on a plain object keyed by UserId.
+function asWarrantMap(old) {
+    if (!old || typeof old !== 'object') return {};
+    if (Array.isArray(old)) {
+        const map = {};
+        old.forEach((v, i) => { if (v && typeof v === 'object') map[String(i + 1)] = v; });
+        return map;
+    }
+    return old;
+}
+
 async function saveWarrantToDatabase(userId, username, reason, officer) {
     await dsUpdate(WARRANT_STORE, WARRANT_KEY, old => {
-        const list = old && typeof old === 'object' ? old : {};
+        const list = asWarrantMap(old);
         list[String(userId)] = { Name: username, Reason: reason || 'N/A', Officer: `${officer} (Discord)`, Time: Math.floor(Date.now() / 1000) };
         return list;
     });
@@ -253,7 +266,7 @@ async function saveWarrantToDatabase(userId, username, reason, officer) {
 async function clearWarrantFromDatabase(userId) {
     let existed = false;
     await dsUpdate(WARRANT_STORE, WARRANT_KEY, old => {
-        const list = old && typeof old === 'object' ? old : {};
+        const list = asWarrantMap(old);
         existed = Boolean(list[String(userId)]);
         delete list[String(userId)];
         return list;
