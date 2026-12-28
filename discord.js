@@ -155,6 +155,108 @@ async function queueCommand(payload) {
     await postJson(url, body, { headers: { 'content-md5': md5 } });
 }
 
+// ───────── Open Cloud DataStore helpers (warrant database + rank requests) ─────────
+// The API key needs Data Stores: read entry, write entry, delete entry and list entry keys
+// for universe ROBLOX_UNIVERSE_ID.
+
+const DS_BASE = `https://apis.roblox.com/datastores/v1/universes/${UNIVERSE_ID}/standard-datastores/datastore`;
+
+async function dsRequest(method, path, { body, headers = {}, tries = 3 } = {}) {
+    let lastError;
+    for (let attempt = 1; attempt <= tries; attempt++) {
+        let res;
+        try {
+            res = await fetch(`${DS_BASE}${path}`, {
+                method,
+                headers: { 'x-api-key': API_KEY, ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+                body,
+            });
+        } catch (err) {
+            lastError = new Error(`Network error: ${err.message}`);
+            lastError.status = 0;
+            if (attempt === tries) break;
+            await sleep(400 * attempt);
+            continue;
+        }
+        if (res.ok || res.status === 404) return res;
+        const detail = (await res.text().catch(() => '')).slice(0, 300);
+        lastError = new Error(`Roblox DataStore ${res.status}: ${detail || res.statusText}`);
+        lastError.status = res.status;
+        if (!RETRY_STATUSES.has(res.status) || attempt === tries) break;
+        await sleep(400 * attempt);
+    }
+    throw lastError;
+}
+
+const q = (store, key) => `?datastoreName=${encodeURIComponent(store)}&entryKey=${encodeURIComponent(key)}`;
+
+// returns { value, version } or { value: null, version: null } when the key doesn't exist
+async function dsGet(store, key) {
+    const res = await dsRequest('GET', `/entries/entry${q(store, key)}`);
+    if (res.status === 404) return { value: null, version: null };
+    return { value: await res.json(), version: res.headers.get('roblox-entry-version') };
+}
+
+async function dsSet(store, key, value, matchVersion) {
+    const body = JSON.stringify(value);
+    const md5 = crypto.createHash('md5').update(body).digest('base64');
+    const extra = matchVersion ? `&matchVersion=${encodeURIComponent(matchVersion)}` : '';
+    await dsRequest('POST', `/entries/entry${q(store, key)}${extra}`, { body, headers: { 'content-md5': md5 }, tries: 1 });
+}
+
+async function dsDelete(store, key) {
+    await dsRequest('DELETE', `/entries/entry${q(store, key)}`);
+}
+
+async function dsListKeys(store, limit = 50) {
+    const res = await dsRequest('GET', `/entries?datastoreName=${encodeURIComponent(store)}&limit=${limit}`);
+    if (res.status === 404) return [];
+    const data = await res.json();
+    return (data.keys || []).map(k => k.key);
+}
+
+// Read-modify-write with a version check, so a server editing the same list at the same time isn't overwritten.
+async function dsUpdate(store, key, transform, tries = 4) {
+    for (let attempt = 1; attempt <= tries; attempt++) {
+        const { value, version } = await dsGet(store, key);
+        const next = transform(value);
+        try {
+            await dsSet(store, key, next, version);
+            return next;
+        } catch (err) {
+            if ((err.status === 409 || err.status === 412) && attempt < tries) { await sleep(300 * attempt); continue; }
+            throw err;
+        }
+    }
+}
+
+// ───────── Saved warrant database (same store the game's RecordsService uses) ─────────
+// One entry "Active" in MPC_Warrants_v1 holds every live warrant keyed by UserId:
+//   { "<userId>": { Name, Reason, Officer, Time } }
+// Writing here means the warrant exists even when no server is running and the player is offline;
+// every server picks it up within a minute and applies it the moment the player joins.
+const WARRANT_STORE = 'MPC_Warrants_v1';
+const WARRANT_KEY = 'Active';
+
+async function saveWarrantToDatabase(userId, username, reason, officer) {
+    await dsUpdate(WARRANT_STORE, WARRANT_KEY, old => {
+        const list = old && typeof old === 'object' ? old : {};
+        list[String(userId)] = { Name: username, Reason: reason || 'N/A', Officer: `${officer} (Discord)`, Time: Math.floor(Date.now() / 1000) };
+        return list;
+    });
+}
+
+async function clearWarrantFromDatabase(userId) {
+    let existed = false;
+    await dsUpdate(WARRANT_STORE, WARRANT_KEY, old => {
+        const list = old && typeof old === 'object' ? old : {};
+        existed = Boolean(list[String(userId)]);
+        delete list[String(userId)];
+        return list;
+    });
+    return existed;
+}
+
 // Turns the real HTTP status into a one-line cause, instead of always blaming permissions.
 function describeQueueFailure(err) {
     switch (err && err.status) {
@@ -232,6 +334,29 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
 
         if (reason) embed.addFields({ name: 'Reason', value: reason, inline: false });
 
+        // Warrants are written straight into the game's saved warrant database, so they don't depend on
+        // a server being online or the player being in one.
+        let savedToDb = null;
+        let dbOk = false;
+        if (action === 'warrant' || action === 'clearwarrant') {
+            try {
+                if (action === 'warrant') {
+                    const username = await noblox.getUsernameFromId(payload.userId);
+                    await saveWarrantToDatabase(payload.userId, username, reason, interaction.user.username);
+                    savedToDb = 'Saved to the warrant database — active in every server and on join';
+                    dbOk = true;
+                } else {
+                    const existed = await clearWarrantFromDatabase(payload.userId);
+                    savedToDb = existed ? 'Removed from the warrant database' : 'No saved warrant was on file';
+                    dbOk = true;
+                }
+            } catch (e) {
+                console.error(`[Game Bridge] warrant database write failed (${e.status ?? 'n/a'}): ${e.message}`);
+                savedToDb = `Warrant database not updated: ${describeQueueFailure(e)}`;
+            }
+            embed.addFields({ name: 'Database', value: savedToDb, inline: false });
+        }
+
         let queued = false;
         let queueError = null;
         if (QUEUEABLE.has(action)) {
@@ -255,7 +380,7 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
             console.error(`[Game Bridge] live publish failed (${e.status ?? 'n/a'}): ${e.message}`);
         }
 
-        if (!queued && !live) {
+        if (!queued && !live && !dbOk) {
             throw new Error(
                 `Live: ${(liveError && liveError.message) || 'n/a'} | `
                 + `Queue: ${queueError ? describeQueueFailure(queueError) : 'n/a'}`
@@ -269,6 +394,8 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
                 : 'Sent to live servers — executes within a few seconds';
         } else if (queued && live) {
             footer = 'Sent live + queued — applies at the next server start if nobody is online';
+        } else if (dbOk) {
+            footer = live ? 'Saved + sent live' : 'Saved — every server picks it up within a minute';
         } else if (queued) {
             footer = 'No live delivery — queued, applies when a server starts';
         } else if (live) {
@@ -283,6 +410,70 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
     } catch (error) {
         console.error('[Game Bridge]', error);
         await interaction.editReply({ content: `❌ Failed to send to game: ${error.message}` });
+    }
+}
+
+// ───────── In-game promotions (BCT) ─────────
+// The game writes { UserId, Name, TargetRank, Reason, Time } to RankRequests_v1 (key = UserId) when a
+// recruit passes BCT (hosted or Auto BCT). We poll it, rank them, log it, and delete the entry.
+const RANK_REQUEST_STORE = 'RankRequests_v1';
+const MAX_AUTO_RANK = 231;        // [E2] Private Second Class — the game can never ask for more than this
+const RANK_POLL_MS = 30 * 1000;
+let rankPollBusy = false;
+
+async function pollRankRequests() {
+    if (rankPollBusy || !API_KEY) return;
+    rankPollBusy = true;
+    try {
+        const keys = await dsListKeys(RANK_REQUEST_STORE, 50);
+        for (const key of keys) {
+            try {
+                const { value: req } = await dsGet(RANK_REQUEST_STORE, key);
+                if (!req || !req.UserId) { await dsDelete(RANK_REQUEST_STORE, key); continue; }
+
+                const userId = Number(req.UserId);
+                const target = Math.min(Number(req.TargetRank) || MAX_AUTO_RANK, MAX_AUTO_RANK);
+                const current = await noblox.getRankInGroup(GROUP_ID, userId);
+                const username = await noblox.getUsernameFromId(userId).catch(() => req.Name || String(userId));
+
+                let result;
+                if (current === 0) {
+                    result = 'Not in the group — skipped';
+                } else if (current >= target) {
+                    result = 'Already at or above that rank — skipped';
+                } else {
+                    await noblox.setRank(GROUP_ID, userId, target);
+                    const roles = await noblox.getRoles(GROUP_ID).catch(() => []);
+                    const role = roles.find(r => r.rank === target);
+                    result = `Promoted to ${role ? role.name : `rank ${target}`}`;
+                }
+                await dsDelete(RANK_REQUEST_STORE, key);
+                console.log(`[Rank Queue] ${username} (${userId}): ${result}`);
+
+                const logChannel = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
+                if (logChannel) {
+                    const thumb = await noblox.getPlayerThumbnail(userId, '420x420', 'png', false, 'Headshot').catch(() => []);
+                    const embed = new EmbedBuilder()
+                        .setTitle('🎖️ In-Game Promotion')
+                        .setColor(result.startsWith('Promoted') ? 0x2ECC71 : 0x95A5A6)
+                        .setThumbnail(thumb[0]?.imageUrl || null)
+                        .addFields(
+                            { name: 'Player', value: `[${username}](https://www.roblox.com/users/${userId}/profile) (\`${userId}\`)`, inline: false },
+                            { name: 'Reason', value: String(req.Reason || 'In-game request').slice(0, 200), inline: true },
+                            { name: 'Result', value: result, inline: true }
+                        )
+                        .setTimestamp();
+                    await logChannel.send({ embeds: [embed] }).catch(() => {});
+                }
+            } catch (err) {
+                // leave the entry so the next poll retries it
+                console.error(`[Rank Queue] ${key} failed: ${err.message}`);
+            }
+        }
+    } catch (err) {
+        console.error(`[Rank Queue] poll failed (${err.status ?? 'n/a'}): ${err.message}`);
+    } finally {
+        rankPollBusy = false;
     }
 }
 
@@ -484,6 +675,11 @@ client.once('clientReady', async () => {
     } catch (error) {
         console.error(error);
     }
+
+    // in-game BCT promotions
+    pollRankRequests();
+    setInterval(pollRankRequests, RANK_POLL_MS);
+    console.log('[USAR Command] Rank request queue polling started.');
 });
 
 // Canvas Image Generator for Spreadsheet Grid
