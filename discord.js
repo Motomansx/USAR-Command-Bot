@@ -135,10 +135,20 @@ async function publish(payload) {
     const message = JSON.stringify(payload);
     if (Buffer.byteLength(message) > 950) throw new Error('Command too large for MessagingService (1 KB limit).');
 
-    await postJson(
-        `https://apis.roblox.com/messaging-service/v1/universes/${UNIVERSE_ID}/topics/${TOPIC}`,
-        JSON.stringify({ message })
-    );
+    // Group-owned API keys are refused by the old v1 messaging endpoint ("User cannot manage universe"),
+    // so publish through the Open Cloud v2 endpoint first and only fall back to v1 for older user keys.
+    try {
+        await postJson(
+            `https://apis.roblox.com/cloud/v2/universes/${UNIVERSE_ID}:publishMessage`,
+            JSON.stringify({ topic: TOPIC, message })
+        );
+    } catch (e) {
+        if (e.status !== 404 && e.status !== 400) throw e;
+        await postJson(
+            `https://apis.roblox.com/messaging-service/v1/universes/${UNIVERSE_ID}/topics/${TOPIC}`,
+            JSON.stringify({ message })
+        );
+    }
 }
 
 // Commands that must still apply when no server is online are also saved to a DataStore queue.
