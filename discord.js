@@ -642,6 +642,56 @@ async function handleRankRequestMessage(message) {
 }
 client.on('messageCreate', message => { handleRankRequestMessage(message).catch(e => console.error('[Rank Webhook]', e.message)); });
 
+// ───────── Game log outbox ─────────
+// Discord blocks/rate-limits Roblox game servers, so the game hands its Discord logs (arrests, warrants, BCT,
+// citations, rank console) to the bot through the "Outbox" entry of the GameLogs_v1 data store.
+// The bot posts each one to its webhook from here, then removes it. Only discord.com webhook URLs are allowed.
+const LOG_STORE = 'GameLogs_v1';
+const LOG_POLL_MS = 10_000;
+let logPollBusy = false, logPollWarned = false;
+const postedLogIds = new Set();
+async function pollLogOutbox() {
+    if (logPollBusy || !API_KEY) return;
+    logPollBusy = true;
+    try {
+        const { value } = await dsGet(LOG_STORE, 'Outbox');
+        const list = Array.isArray(value) ? value : (value && typeof value === 'object' ? Object.values(value) : []);
+        const done = [];
+        for (const item of list) {
+            if (!item || !item.Id) continue;
+            if (postedLogIds.has(item.Id)) { done.push(item.Id); continue; }
+            if (!/^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/.test(String(item.Url || ''))) { done.push(item.Id); continue; }
+            if (item.Time && Date.now() / 1000 - Number(item.Time) > 86400) { done.push(item.Id); continue; }
+            const res = await fetch(item.Url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: item.Body });
+            if (res.status === 429) {
+                const wait = Number((await res.json().catch(() => ({}))).retry_after || 2);
+                await sleep(Math.min(wait, 10) * 1000);
+                break; // try the rest next poll
+            }
+            if (res.ok || (res.status >= 400 && res.status < 500)) {
+                // 4xx other than 429 = bad webhook/body: drop it so it doesn't block the queue
+                if (!res.ok) console.error(`[Game Logs] ${item.Log} rejected by Discord (${res.status}): ${(await res.text().catch(() => '')).slice(0, 200)}`);
+                postedLogIds.add(item.Id);
+                done.push(item.Id);
+            }
+            await sleep(400);
+        }
+        if (done.length) {
+            const gone = new Set(done);
+            await dsUpdate(LOG_STORE, 'Outbox', old => (Array.isArray(old) ? old : []).filter(v => v && !gone.has(v.Id)));
+            if (postedLogIds.size > 2000) postedLogIds.clear();
+        }
+        logPollWarned = false;
+    } catch (err) {
+        if (!logPollWarned) {
+            logPollWarned = true;
+            console.error(`[Game Logs] outbox poll failed (${err.status ?? 'n/a'}): ${err.message}`);
+        }
+    } finally {
+        logPollBusy = false;
+    }
+}
+
 let rankPollWarned = false;
 async function pollRankRequests() {
     if (rankPollBusy || !API_KEY) return;
@@ -898,6 +948,8 @@ client.once('clientReady', async () => {
     // in-game BCT promotions
     pollRankRequests();
     setInterval(pollRankRequests, RANK_POLL_MS);
+    pollLogOutbox();
+    setInterval(pollLogOutbox, LOG_POLL_MS);
     console.log('[USAR Command] Rank request queue polling started.');
 });
 
