@@ -587,7 +587,7 @@ async function writeBotStatus(info) {
 // game's Webhooks module as RankBot). The message holds a JSON request:  RANKREQ {"userId":..,"rank":231,"kind":"BCT",...}
 // Only messages sent by THAT webhook are trusted; everyone else posting "RANKREQ" is ignored.
 const RANK_WEBHOOK_URL = process.env.RANK_WEBHOOK_URL || '';
-const RANK_WEBHOOK_ID = (RANK_WEBHOOK_URL.match(/webhooks\/(\d+)\//) || [])[1] || process.env.RANK_WEBHOOK_ID || '';
+const RANK_WEBHOOK_ID = (RANK_WEBHOOK_URL.match(/webhooks\/(\d+)\//) || [])[1] || process.env.RANK_WEBHOOK_ID || '1587558905125535744'; // #rank-requests webhook
 const seenRankMessages = new Set();
 
 async function handleRankRequestMessage(message) {
