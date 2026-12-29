@@ -503,7 +503,7 @@ function rankCeiling(rank) {
 async function promoteFromRequest(req) {
     const userId = Number(req.UserId);
     const manual = req.Kind === 'Manual';
-    const current = await noblox.getRankInGroup(GROUP_ID, userId);
+    let current = await noblox.getRankInGroup(GROUP_ID, userId);
     const username = await noblox.getUsernameFromId(userId).catch(() => req.Name || String(userId));
     let target = Number(req.TargetRank) || MAX_AUTO_RANK;
     let requesterLine = null;
@@ -534,7 +534,16 @@ async function promoteFromRequest(req) {
     } else {
         target = Math.min(target, MAX_AUTO_RANK);     // BCT can only ever ask for PV2
         if (current === 0) {
-            result = 'Not in the group — skipped';
+            // passed BCT but not in the group yet: accept their pending join request, then rank them
+            try {
+                await noblox.handleJoinRequest(GROUP_ID, userId, true);
+                current = await noblox.getRankInGroup(GROUP_ID, userId);
+            } catch (e) {
+                console.log(`[Rank Queue] no join request to accept for ${userId}: ${e.message}`);
+            }
+        }
+        if (current === 0) {
+            result = 'Not in the group and no join request to accept — they need to request to join, then pass again or use /rank';
         } else if (current >= target) {
             result = 'Already at or above that rank — skipped';
         } else {
