@@ -191,20 +191,19 @@ noblox.setRank = async (groupId, userId, rank, ...rest) => {
 const QUEUEABLE = new Set(['ban', 'unban', 'blacklist', 'unblacklist', 'warrant', 'clearwarrant']);
 const QUEUE_STORE = 'DiscordPending_v1';
 
+// The key can't create new entries in DiscordPending_v1 (Roblox answers INSUFFICIENT_SCOPE), but it can
+// write RankRequests_v1. So offline commands go into ONE entry there ("BridgeQueue": { [id]: payload }),
+// which every game server drains (DiscordBridgeService). One server claims each command, runs it, removes it.
+const BRIDGE_QUEUE_STORE = 'RankRequests_v1';
+const BRIDGE_QUEUE_KEY = 'BridgeQueue';
 async function queueCommand(payload) {
-    // same Open Cloud call the rank queue / warrant database use (those work with this key)
-    let lastErr;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-            await dsSet(QUEUE_STORE, String(payload.id), payload);
-            return;
-        } catch (err) {
-            lastErr = err;
-            if (![0, 429, 500, 502, 503, 504].includes(err.status)) break;
-            await sleep(500 * attempt);
-        }
-    }
-    throw lastErr;
+    await dsUpdate(BRIDGE_QUEUE_STORE, BRIDGE_QUEUE_KEY, old => {
+        const map = old && typeof old === 'object' && !Array.isArray(old) ? old : {};
+        const cutoff = Math.floor(Date.now() / 1000) - 7 * 86400;      // drop week-old leftovers
+        for (const [k, v] of Object.entries(map)) if (!v || (Number(v.ts) || 0) < cutoff) delete map[k];
+        map[String(payload.id)] = { ...payload, ts: Number(payload.ts) || Math.floor(Date.now() / 1000) };
+        return map;
+    });
 }
 
 // ───────── Open Cloud DataStore helpers (warrant database + rank requests) ─────────
