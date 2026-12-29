@@ -450,57 +450,131 @@ const MAX_AUTO_RANK = 231;        // [E2] Private Second Class — the game can 
 const RANK_POLL_MS = 30 * 1000;
 let rankPollBusy = false;
 
+// The game keeps every pending promotion in ONE entry ("Pending" in RankRequests_v1):
+//   { "<userId>": { UserId, Name, TargetRank, Reason, Time, JobId } }
+// so the bot only needs Read + Update on Data Stores (the same permissions the warrant database uses).
+const RANK_PENDING_KEY = 'Pending';
+
+// Who may change ranks from the in-game Rank Console (checked again here against their REAL group rank,
+// so a request can never do more than the officer could do on the group page)
+const RANK_CONSOLE_MIN = 245;               // O4 Major and above
+const RANK_CONSOLE_NEVER = new Set([250]);  // Bots
+function rankCeiling(rank) {
+    if (rank >= 255) return 254;
+    if (rank >= 252) return 249;            // DEV / CSM / DCG
+    return rank - 1;
+}
+
+async function promoteFromRequest(req) {
+    const userId = Number(req.UserId);
+    const manual = req.Kind === 'Manual';
+    const current = await noblox.getRankInGroup(GROUP_ID, userId);
+    const username = await noblox.getUsernameFromId(userId).catch(() => req.Name || String(userId));
+    let target = Number(req.TargetRank) || MAX_AUTO_RANK;
+    let requesterLine = null;
+
+    let result, ok = false;
+    if (manual) {
+        const requesterId = Number(req.RequesterId);
+        const requesterRank = requesterId ? await noblox.getRankInGroup(GROUP_ID, requesterId) : 0;
+        const requesterName = await noblox.getUsernameFromId(requesterId).catch(() => req.RequesterName || String(requesterId));
+        requesterLine = `[${requesterName}](https://www.roblox.com/users/${requesterId}/profile)`;
+        if (requesterRank < RANK_CONSOLE_MIN || requesterRank === 250) {
+            result = 'Refused — requester is below Major';
+        } else if (requesterId === userId) {
+            result = 'Refused — you can\'t change your own rank';
+        } else if (target > rankCeiling(requesterRank) || RANK_CONSOLE_NEVER.has(target)) {
+            result = 'Refused — that rank is above what the requester can give';
+        } else if (current >= requesterRank && requesterRank < 255) {
+            result = 'Refused — target is the requester\'s rank or higher';
+        } else if (current === 0) {
+            result = 'Not in the group — skipped';
+        } else if (current === target) {
+            result = 'Already has that rank';
+            ok = true;
+        } else {
+            await noblox.setRank(GROUP_ID, userId, target);
+            ok = true;
+        }
+    } else {
+        target = Math.min(target, MAX_AUTO_RANK);     // BCT can only ever ask for PV2
+        if (current === 0) {
+            result = 'Not in the group — skipped';
+        } else if (current >= target) {
+            result = 'Already at or above that rank — skipped';
+        } else {
+            await noblox.setRank(GROUP_ID, userId, target);
+            ok = true;
+        }
+    }
+    const roles = await noblox.getRoles(GROUP_ID).catch(() => []);
+    const roleName = r => (roles.find(x => x.rank === r) || {}).name || `rank ${r}`;
+    if (ok && !result) result = `${target > current ? 'Promoted' : 'Demoted'} to ${roleName(target)}`;
+    console.log(`[Rank Queue] ${username} (${userId}): ${result}`);
+
+    const logChannel = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
+    if (logChannel) {
+        const thumb = await noblox.getPlayerThumbnail(userId, '420x420', 'png', false, 'Headshot').catch(() => []);
+        const fields = [
+            { name: 'Player', value: `[${username}](https://www.roblox.com/users/${userId}/profile) (\`${userId}\`)`, inline: false },
+            { name: 'From', value: current ? roleName(current) : 'Not in group', inline: true },
+            { name: 'To', value: roleName(target), inline: true },
+        ];
+        if (requesterLine) fields.push({ name: 'Requested by', value: requesterLine, inline: true });
+        fields.push({ name: 'Reason', value: String(req.Reason || 'In-game request').slice(0, 200), inline: false });
+        fields.push({ name: 'Result', value: result, inline: false });
+        const embed = new EmbedBuilder()
+            .setTitle(manual ? '🎖️ Rank Console' : '🎖️ In-Game Promotion')
+            .setColor(ok ? 0x2ECC71 : 0xC0392B)
+            .setThumbnail(thumb[0]?.imageUrl || null)
+            .addFields(fields)
+            .setTimestamp();
+        await logChannel.send({ embeds: [embed] }).catch(() => {});
+    }
+    return { Ok: ok, Result: result, Time: Math.floor(Date.now() / 1000), TargetRank: target };
+}
+
+let rankPollWarned = false;
 async function pollRankRequests() {
     if (rankPollBusy || !API_KEY) return;
     rankPollBusy = true;
     try {
-        const keys = await dsListKeys(RANK_REQUEST_STORE, 50);
-        for (const key of keys) {
+        const { value } = await dsGet(RANK_REQUEST_STORE, RANK_PENDING_KEY);
+        const pending = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+        const done = [];
+        const results = {};
+        for (const [key, req] of Object.entries(pending)) {
+            if (!req || !req.UserId) { done.push(key); continue; }
             try {
-                const { value: req } = await dsGet(RANK_REQUEST_STORE, key);
-                if (!req || !req.UserId) { await dsDelete(RANK_REQUEST_STORE, key); continue; }
-
-                const userId = Number(req.UserId);
-                const target = Math.min(Number(req.TargetRank) || MAX_AUTO_RANK, MAX_AUTO_RANK);
-                const current = await noblox.getRankInGroup(GROUP_ID, userId);
-                const username = await noblox.getUsernameFromId(userId).catch(() => req.Name || String(userId));
-
-                let result;
-                if (current === 0) {
-                    result = 'Not in the group — skipped';
-                } else if (current >= target) {
-                    result = 'Already at or above that rank — skipped';
-                } else {
-                    await noblox.setRank(GROUP_ID, userId, target);
-                    const roles = await noblox.getRoles(GROUP_ID).catch(() => []);
-                    const role = roles.find(r => r.rank === target);
-                    result = `Promoted to ${role ? role.name : `rank ${target}`}`;
-                }
-                await dsDelete(RANK_REQUEST_STORE, key);
-                console.log(`[Rank Queue] ${username} (${userId}): ${result}`);
-
-                const logChannel = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
-                if (logChannel) {
-                    const thumb = await noblox.getPlayerThumbnail(userId, '420x420', 'png', false, 'Headshot').catch(() => []);
-                    const embed = new EmbedBuilder()
-                        .setTitle('🎖️ In-Game Promotion')
-                        .setColor(result.startsWith('Promoted') ? 0x2ECC71 : 0x95A5A6)
-                        .setThumbnail(thumb[0]?.imageUrl || null)
-                        .addFields(
-                            { name: 'Player', value: `[${username}](https://www.roblox.com/users/${userId}/profile) (\`${userId}\`)`, inline: false },
-                            { name: 'Reason', value: String(req.Reason || 'In-game request').slice(0, 200), inline: true },
-                            { name: 'Result', value: result, inline: true }
-                        )
-                        .setTimestamp();
-                    await logChannel.send({ embeds: [embed] }).catch(() => {});
-                }
+                results[key] = await promoteFromRequest(req);
+                done.push(key);
             } catch (err) {
-                // leave the entry so the next poll retries it
-                console.error(`[Rank Queue] ${key} failed: ${err.message}`);
+                // leave it so the next poll retries
+                console.error(`[Rank Queue] ${req.Name || key} failed: ${err.message}`);
             }
         }
+        if (done.length) {
+            await dsUpdate(RANK_REQUEST_STORE, RANK_PENDING_KEY, old => {
+                const map = old && typeof old === 'object' && !Array.isArray(old) ? old : {};
+                for (const k of done) delete map[k];
+                return map;
+            });
+        }
+        if (Object.keys(results).length) {
+            // the game reads this back to show the officer what happened; keep the last day only
+            await dsUpdate(RANK_REQUEST_STORE, 'Results', old => {
+                const map = old && typeof old === 'object' && !Array.isArray(old) ? old : {};
+                const cutoff = Math.floor(Date.now() / 1000) - 86400;
+                for (const [k, v] of Object.entries(map)) if (!v || (v.Time || 0) < cutoff) delete map[k];
+                return Object.assign(map, results);
+            });
+        }
+        rankPollWarned = false;
     } catch (err) {
-        console.error(`[Rank Queue] poll failed (${err.status ?? 'n/a'}): ${err.message}`);
+        if (!rankPollWarned) {
+            rankPollWarned = true;
+            console.error(`[Rank Queue] poll failed (${err.status ?? 'n/a'}): ${err.message} — check the API key has Data Stores Read + Update for Game Demo`);
+        }
     } finally {
         rankPollBusy = false;
     }
