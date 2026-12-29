@@ -9,7 +9,9 @@ const pool = new Pool({
     ssl: { rejectUnauthorized: false }
 });
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+// GuildMessages + MessageContent: the bot reads rank requests the game posts through the #rank-requests webhook.
+// MessageContent is a privileged intent: turn it on in the Discord Developer Portal → Bot → Message Content Intent.
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] });
 const GROUP_ID = 34395815;
 const OWNER_DISCORD_ID = '1192582006639448185';
 const SETRANK_ROLE_ID = '1582783022846050314';
@@ -150,6 +152,39 @@ async function publish(payload) {
         );
     }
 }
+
+// ───────── Rank signal ─────────
+// Every time the bot changes someone's rank in the main group (BCT queue, Rank Console, /rank, /promote, ...)
+// it tells the game "this player was ranked", so the server they're in refreshes their tag, team and
+// rank tabs on the spot — no rejoin needed. Done by wrapping noblox.setRank once, so every command gets it.
+let groupRolesCache = null;
+async function groupRoleName(rank) {
+    if (!groupRolesCache) groupRolesCache = await noblox.getRoles(GROUP_ID).catch(() => null);
+    const role = (groupRolesCache || []).find(r => r.rank === Number(rank));
+    return role ? role.name : null;
+}
+async function sendRankSignal(userId, rank) {
+    if (!API_KEY) return;
+    const payload = { id: crypto.randomUUID(), action: 'refreshrank', userId: Number(userId), rank: Number(rank), by: 'Rank bot' };
+    const role = await groupRoleName(rank);
+    if (role) payload.role = role;
+    try {
+        await publish(payload);
+        console.log(`[Rank Signal] told the game ${userId} is now rank ${rank}`);
+    } catch (err) {
+        console.error(`[Rank Signal] couldn't reach the game for ${userId}: ${err.message}`);
+    }
+}
+const _setRank = noblox.setRank.bind(noblox);
+noblox.setRank = async (groupId, userId, rank, ...rest) => {
+    const result = await _setRank(groupId, userId, rank, ...rest);
+    if (Number(groupId) === GROUP_ID) {
+        // noblox may return the new role object; use its rank if it did
+        const newRank = result && typeof result === 'object' && result.rank != null ? result.rank : rank;
+        sendRankSignal(userId, newRank).catch(() => {});
+    }
+    return result;
+};
 
 // Commands that must still apply when no server is online are also saved to a DataStore queue.
 // Servers drain it when they start up (and once a minute) — see DiscordBridgeService.
@@ -534,6 +569,59 @@ async function promoteFromRequest(req) {
     return { Ok: ok, Result: result, Time: Math.floor(Date.now() / 1000), TargetRank: target };
 }
 
+// Heartbeat the game (and Studio) can read: proves the bot is running this version and shows its last error.
+const BOT_VERSION = 'rank-signal-1';
+let lastStatusWrite = 0;
+async function writeBotStatus(info) {
+    const now = Date.now();
+    if (info.Ok && !info.Processed && now - lastStatusWrite < 120000) return; // quiet polls: every 2 min
+    lastStatusWrite = now;
+    let cookieUser = null;
+    try { const me = await noblox.getAuthenticatedUser(); cookieUser = me && (me.name || me.UserName || me.username); } catch { cookieUser = 'cookie invalid'; }
+    const status = { ...info, Time: Math.floor(now / 1000), Version: BOT_VERSION, RankAccount: cookieUser };
+    try { await dsSet(RANK_REQUEST_STORE, 'BotStatus', status); } catch (e) { console.error('[Rank Queue] status write failed:', e.message); }
+}
+
+// ───────── Rank requests from the game, delivered by Discord webhook ─────────
+// The game posts a message through ONE private webhook (env RANK_WEBHOOK_URL, the same link that's pasted into the
+// game's Webhooks module as RankBot). The message holds a JSON request:  RANKREQ {"userId":..,"rank":231,"kind":"BCT",...}
+// Only messages sent by THAT webhook are trusted; everyone else posting "RANKREQ" is ignored.
+const RANK_WEBHOOK_URL = process.env.RANK_WEBHOOK_URL || '';
+const RANK_WEBHOOK_ID = (RANK_WEBHOOK_URL.match(/webhooks\/(\d+)\//) || [])[1] || process.env.RANK_WEBHOOK_ID || '';
+const seenRankMessages = new Set();
+
+async function handleRankRequestMessage(message) {
+    if (!RANK_WEBHOOK_ID || message.webhookId !== RANK_WEBHOOK_ID) return;
+    if (seenRankMessages.has(message.id)) return;
+    seenRankMessages.add(message.id);
+    const m = (message.content || '').match(/RANKREQ\s*(\{[\s\S]*\})/);
+    if (!m) return;
+    let data;
+    try { data = JSON.parse(m[1]); } catch { await message.react('❓').catch(() => {}); return; }
+    // too old = a retry the game already gave up on
+    if (data.t && Math.abs(Date.now() / 1000 - Number(data.t)) > 900) { await message.react('⌛').catch(() => {}); return; }
+    const req = {
+        UserId: Number(data.userId),
+        Name: data.name,
+        TargetRank: Number(data.rank),
+        Reason: data.reason || (data.kind === 'BCT' ? 'Passed BCT' : 'In-game request'),
+        Kind: data.kind === 'Manual' ? 'Manual' : 'BCT',
+        RequesterId: data.requesterId ? Number(data.requesterId) : undefined,
+        RequesterName: data.requesterName,
+    };
+    if (!req.UserId || !req.TargetRank) { await message.react('❓').catch(() => {}); return; }
+    try {
+        const res = await promoteFromRequest(req);
+        await message.react(res.Ok ? '✅' : '❌').catch(() => {});
+        await message.reply({ content: `${res.Ok ? '✅' : '❌'} **${req.Name || req.UserId}** — ${res.Result}`, allowedMentions: { parse: [] } }).catch(() => {});
+    } catch (err) {
+        console.error(`[Rank Webhook] ${req.UserId} failed: ${err.message}`);
+        await message.react('⚠️').catch(() => {});
+        await message.reply({ content: `⚠️ Couldn't rank **${req.Name || req.UserId}**: ${String(err.message).slice(0, 300)}`, allowedMentions: { parse: [] } }).catch(() => {});
+    }
+}
+client.on('messageCreate', message => { handleRankRequestMessage(message).catch(e => console.error('[Rank Webhook]', e.message)); });
+
 let rankPollWarned = false;
 async function pollRankRequests() {
     if (rankPollBusy || !API_KEY) return;
@@ -549,8 +637,9 @@ async function pollRankRequests() {
                 results[key] = await promoteFromRequest(req);
                 done.push(key);
             } catch (err) {
-                // leave it so the next poll retries
+                // leave it so the next poll retries; record why so it can be seen from the game
                 console.error(`[Rank Queue] ${req.Name || key} failed: ${err.message}`);
+                results[key] = { Ok: false, Result: `Bot error: ${String(err.message).slice(0, 150)}`, Time: Math.floor(Date.now() / 1000), Retrying: true };
             }
         }
         if (done.length) {
@@ -570,11 +659,13 @@ async function pollRankRequests() {
             });
         }
         rankPollWarned = false;
+        await writeBotStatus({ Ok: true, Processed: done.length, Results: results });
     } catch (err) {
         if (!rankPollWarned) {
             rankPollWarned = true;
             console.error(`[Rank Queue] poll failed (${err.status ?? 'n/a'}): ${err.message} — check the API key has Data Stores Read + Update for Game Demo`);
         }
+        await writeBotStatus({ Ok: false, Error: `${err.status ?? 'n/a'} ${err.message}` });
     } finally {
         rankPollBusy = false;
     }
@@ -586,6 +677,8 @@ const SETRANK_CHANNEL_ID = '1526041058553630730';
 const BACKGROUND_CHANNEL_ID = '1548441081786663072';
 
 client.once('clientReady', async () => {
+    if (!RANK_WEBHOOK_ID) console.warn('[Rank Webhook] RANK_WEBHOOK_URL is not set — in-game rank requests will be ignored.');
+    else console.log(`[Rank Webhook] listening for rank requests from webhook ${RANK_WEBHOOK_ID}`);
     console.log(`[USAR Command] Logged in as ${client.user.tag}`);
 
     try {
