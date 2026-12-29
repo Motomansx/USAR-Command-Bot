@@ -598,6 +598,16 @@ async function writeBotStatus(info) {
 const RANK_WEBHOOK_URL = process.env.RANK_WEBHOOK_URL || '';
 const RANK_WEBHOOK_ID = (RANK_WEBHOOK_URL.match(/webhooks\/(\d+)\//) || [])[1] || process.env.RANK_WEBHOOK_ID || '1587558905125535744'; // #rank-requests webhook
 const seenRankMessages = new Set();
+// The game sends each request twice (Pending data store + webhook) with the same id: handle it once.
+const handledRankIds = new Map(); // id -> time
+function claimRankId(id) {
+    if (!id) return true;
+    const now = Date.now();
+    for (const [k, t] of handledRankIds) if (now - t > 3600000) handledRankIds.delete(k);
+    if (handledRankIds.has(id)) return false;
+    handledRankIds.set(id, now);
+    return true;
+}
 
 async function handleRankRequestMessage(message) {
     if (!RANK_WEBHOOK_ID || message.webhookId !== RANK_WEBHOOK_ID) return;
@@ -619,6 +629,7 @@ async function handleRankRequestMessage(message) {
         RequesterName: data.requesterName,
     };
     if (!req.UserId || !req.TargetRank) { await message.react('❓').catch(() => {}); return; }
+    if (!claimRankId(data.id)) { await message.react('👍').catch(() => {}); return; } // already done from the data store
     try {
         const res = await promoteFromRequest(req);
         await message.react(res.Ok ? '✅' : '❌').catch(() => {});
@@ -642,12 +653,15 @@ async function pollRankRequests() {
         const results = {};
         for (const [key, req] of Object.entries(pending)) {
             if (!req || !req.UserId) { done.push(key); continue; }
+            if (req.Time && Date.now() / 1000 - Number(req.Time) > 86400) { done.push(key); continue; } // stale
+            if (!claimRankId(req.Id)) { done.push(key); continue; }   // already done from the webhook
             try {
                 results[key] = await promoteFromRequest(req);
                 done.push(key);
             } catch (err) {
                 // leave it so the next poll retries; record why so it can be seen from the game
                 console.error(`[Rank Queue] ${req.Name || key} failed: ${err.message}`);
+                if (req.Id) handledRankIds.delete(req.Id);
                 results[key] = { Ok: false, Result: `Bot error: ${String(err.message).slice(0, 150)}`, Time: Math.floor(Date.now() / 1000), Retrying: true };
             }
         }
