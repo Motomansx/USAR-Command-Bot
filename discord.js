@@ -192,12 +192,19 @@ const QUEUEABLE = new Set(['ban', 'unban', 'blacklist', 'unblacklist', 'warrant'
 const QUEUE_STORE = 'DiscordPending_v1';
 
 async function queueCommand(payload) {
-    const body = JSON.stringify(payload);
-    const md5 = crypto.createHash('md5').update(body).digest('base64');
-    const url = `https://apis.roblox.com/datastores/v1/universes/${UNIVERSE_ID}/standard-datastores/datastore/entries/entry`
-        + `?datastoreName=${QUEUE_STORE}&entryKey=${encodeURIComponent(payload.id)}`;
-
-    await postJson(url, body, { headers: { 'content-md5': md5 } });
+    // same Open Cloud call the rank queue / warrant database use (those work with this key)
+    let lastErr;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            await dsSet(QUEUE_STORE, String(payload.id), payload);
+            return;
+        } catch (err) {
+            lastErr = err;
+            if (![0, 429, 500, 502, 503, 504].includes(err.status)) break;
+            await sleep(500 * attempt);
+        }
+    }
+    throw lastErr;
 }
 
 // ───────── Open Cloud DataStore helpers (warrant database + rank requests) ─────────
@@ -323,7 +330,7 @@ async function clearWarrantFromDatabase(userId) {
 function describeQueueFailure(err) {
     switch (err && err.status) {
         case 401: return 'API key rejected (bad key or IP allowlist)';
-        case 403: return 'API key lacks the Data Stores write permission';
+        case 403: return `Roblox refused the save (403): ${String((err && (err.detail || err.message)) || '').slice(0, 160)}`;
         case 404: return `Data Store API unreachable for universe ${UNIVERSE_ID}`;
         case 409: return 'queue entry already exists';
         case 429: return 'Roblox rate limit — try again in a moment';
