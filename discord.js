@@ -44,6 +44,37 @@ const userOpt = o => o.setName('user').setDescription('Roblox username or User I
 const reasonOpt = (required = true) => o =>
     o.setName('reason').setDescription('Reason').setRequired(required).setMaxLength(200);
 
+// ───────── UCMJ articles (same list as the game's ReplicatedStorage.Shared.UCMJ) ─────────
+const UCMJ_ARTICLES = [
+    ['A', 'Admin Privilege Malpractice'], ['B', 'Exploitation'], ['C', 'Accessory After the Fact'], ['D', 'Conspiracy'],
+    ['E', 'Solicitation'], ['F', 'Treason'], ['G', 'Fraudulent Enlistment'], ['H', 'Unlawful Enlistment'], ['I', 'Desertion'],
+    ['J', 'AWOL'], ['K-1', 'Resisting / Fleeing Arrest'], ['K-2', 'Obstruction of Justice'], ['L', 'Contempt Toward Officials'],
+    ['M', 'Disrespect to Officer'], ['M-1', 'Disrespect to NCO'], ['N', 'Assault/Disobeying Officer'], ['O', 'Failure to Obey Order'],
+    ['Q', 'Unlawful Detention'], ['R', 'ROE Violation'], ['S', 'Misbehaviour Before Enemy'], ['T', 'Improper Countersign Use'],
+    ['U', 'Abuse of LE Privileges'], ['V-1', 'Abuse of Rank Privileges'], ['W', 'Aiding the Enemy'], ['Y-1', 'Misconduct'],
+    ['Y-2', 'Conduct Unbecoming'], ['Y-3', 'Misuse of Equipment'], ['Z', 'Espionage'], ['AA-1', 'False Statement/Evidence'],
+    ['AA-2', 'Slander'], ['AB', 'Neglecting Duties'], ['AD', 'Rioting Against the US'], ['AE', 'Murder'], ['AF', 'Manslaughter'],
+    ['AI-1', 'Forgery'], ['AI-2', 'Selling Military Property'], ['AJ', 'Threats'], ['AK', 'False Arrest'],
+    ['AL', 'Unauthorized Insignia/Uniform'], ['AM', 'Extortion'], ['AN', 'Exploiting'], ['AO', 'Attempted Murder'],
+    ['AP', 'Trespassing'], ['AQ', 'Buildering'], ['AR', 'Stolen Valor'], ['AS', 'Impersonation'], ['AT', 'Creating False Doctrine'],
+    ['AX', 'Misuse of Emergency Systems'],
+];
+const UCMJ_BY_KEY = new Map(UCMJ_ARTICLES.map(([code, title]) => [code.replace(/-/g, '').toUpperCase(), { code, title }]));
+// "AE O R" / "AE, O, R" / "Article AE + K-1" -> { label: "Article AE, O, R", list: [...] } ; throws on unknown codes
+function parseCharges(text) {
+    const cleaned = String(text || '').replace(/articles?/gi, ' ').replace(/\bart\.?(?=\s)/gi, ' ');
+    const tokens = cleaned.match(/[A-Za-z0-9-]+/g) || [];
+    const list = [], bad = [];
+    for (const t of tokens) {
+        const hit = UCMJ_BY_KEY.get(t.replace(/-/g, '').toUpperCase());
+        if (!hit) { bad.push(t); continue; }
+        if (!list.some(x => x.code === hit.code) && list.length < 8) list.push(hit);
+    }
+    if (bad.length) throw new Error(`Not a UCMJ article: ${bad.join(', ')}. Use codes like AE O R (see the list in autocomplete).`);
+    if (!list.length) throw new Error('Give at least one UCMJ article, e.g. AE O R');
+    return { label: `Article ${list.map(x => x.code).join(', ')}`, list };
+}
+
 const gameCommand = new SlashCommandBuilder()
     .setName('game')
     .setDescription('Issue moderation actions inside the Roblox game')
@@ -61,8 +92,8 @@ const gameCommand = new SlashCommandBuilder()
         .addStringOption(userOpt))
     .addSubcommand(s => s.setName('warrant').setDescription('Issue an arrest warrant on a player')
         .addStringOption(userOpt)
-        .addStringOption(o => o.setName('reason').setDescription('Warrant reason (max 60 chars)')
-            .setRequired(true).setMaxLength(60)))
+        .addStringOption(o => o.setName('charges').setDescription('UCMJ articles, e.g. AE O R (the arrest will be for exactly these)')
+            .setRequired(true).setMaxLength(60).setAutocomplete(true)))
     .addSubcommand(s => s.setName('clearwarrant').setDescription('Clear a player\'s warrant')
         .addStringOption(userOpt))
     .addSubcommand(s => s.setName('kick').setDescription('Kick a player from whatever server they\'re in')
@@ -413,7 +444,13 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
             action,
             by: interaction.user.username,
         };
-        const reason = interaction.options.getString('reason');
+        let reason = interaction.options.getString('reason');
+        if (action === 'warrant') {
+            // warrants are UCMJ articles: "AE O R" -> "Article AE, O, R" (the game arrests for exactly these)
+            const parsed = parseCharges(interaction.options.getString('charges') || reason);
+            reason = parsed.label;
+            payload.charges = parsed.list.map(x => x.code);
+        }
         if (reason) payload.reason = reason;
 
         const style = STYLE[action];
@@ -1150,6 +1187,21 @@ async function updateAwardBoard(guild) {
 
 client.on('interactionCreate', async interaction => {
     if (interaction.isAutocomplete()) {
+        if (interaction.commandName === 'game' && interaction.options.getFocused(true).name === 'charges') {
+            // suggest the next article: keep what's typed, complete the last code
+            const typed = interaction.options.getFocused();
+            const parts = typed.split(/[\s,+]+/);
+            const last = (parts.pop() || '').toUpperCase().replace(/-/g, '');
+            const before = parts.filter(Boolean).join(' ');
+            const options = UCMJ_ARTICLES
+                .filter(([code, title]) => !last || code.replace(/-/g, '').startsWith(last) || title.toUpperCase().includes(last))
+                .slice(0, 25)
+                .map(([code, title]) => {
+                    const value = (before ? `${before} ${code}` : code).slice(0, 60);
+                    return { name: `${value}  —  ${title}`.slice(0, 100), value };
+                });
+            return interaction.respond(options).catch(() => {});
+        }
         if (interaction.commandName === 'setrank') {
             if (!(await canUseSetRank(interaction))) {
                 return interaction.respond([]).catch(() => {});
