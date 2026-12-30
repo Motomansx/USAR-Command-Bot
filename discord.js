@@ -325,6 +325,51 @@ async function clearWarrantFromDatabase(userId) {
     return existed;
 }
 
+// ───────── Ban records (same format the game's BanService uses) ─────────
+const BAN_STORE = 'GameBans_v1';
+const BAN_UNITS = { S: 1, MIN: 60, H: 3600, D: 86400, W: 604800, M: 2592000, MO: 2592000, Y: 31536000 };
+function parseBanDuration(value) {
+    if (value == null || value === '') return null;
+    const v = String(value).toUpperCase().replace(/\s/g, '');
+    if (['PERM', 'PERMANENT', '0', '-1'].includes(v)) return null;
+    let total = 0, matched = false;
+    for (const m of v.matchAll(/(\d+)([A-Z]*)/g)) {
+        matched = true;
+        const unit = m[2] || 'S';
+        const mult = BAN_UNITS[unit] || BAN_UNITS[unit[0]];
+        if (!mult) throw new Error(`Couldn't read the ban length "${value}". Use like 7D, 12H, 1W:2D or perm`);
+        total += Number(m[1]) * mult;
+    }
+    if (!matched || total <= 0) throw new Error(`Couldn't read the ban length "${value}". Use like 7D, 12H, 1W:2D or perm`);
+    return Math.min(total, 365 * 86400);
+}
+async function saveBanRecord(userId, action, reason, by, duration) {
+    const now = Math.floor(Date.now() / 1000);
+    const seconds = action === 'ban' ? parseBanDuration(duration) : null;
+    let wasActive = false;
+    await dsUpdate(BAN_STORE, String(userId), old => {
+        const entry = old && typeof old === 'object' && !Array.isArray(old) ? old : {};
+        entry.History = Array.isArray(entry.History) ? entry.History : [];
+        wasActive = entry.Active === true && (!entry.Expires || now < entry.Expires);
+        const who = `${by} (Discord)`;
+        if (action === 'ban') {
+            entry.Active = true;
+            entry.Reason = (reason || 'N/A').slice(0, 200);
+            entry.By = who;
+            entry.Time = now;
+            if (seconds) entry.Expires = now + seconds; else delete entry.Expires;
+            entry.History.unshift({ Action: 'BAN', Reason: entry.Reason, By: who, Time: now, Expires: entry.Expires });
+        } else {
+            entry.Active = false;
+            entry.History.unshift({ Action: 'UNBAN', By: who, Time: now });
+        }
+        entry.History = entry.History.slice(0, 25);
+        return entry;
+    });
+    if (action === 'ban') return seconds ? `Banned for ${Math.round(seconds / 3600 * 10) / 10}h — blocked on join in every server, even if none are running` : 'Permanent ban — blocked on join in every server, even if none are running';
+    return wasActive ? 'Unbanned — they can join right now, no server needed' : 'They had no active ban record (cleared any old ones too) — they can join';
+}
+
 // Turns the real HTTP status into a one-line cause, instead of always blaming permissions.
 function describeQueueFailure(err) {
     switch (err && err.status) {
@@ -401,6 +446,19 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
         }
 
         if (reason) embed.addFields({ name: 'Reason', value: reason, inline: false });
+
+        // Bans / unbans are written straight into the game's ban records (GameBans_v1, the store the game's
+        // BanService checks on every join), so they work even when no server is running.
+        if (action === 'ban' || action === 'unban') {
+            try {
+                const r = await saveBanRecord(payload.userId, action, reason, interaction.user.username, payload.duration);
+                payload.direct = true;
+                embed.addFields({ name: 'Ban record', value: r, inline: false });
+            } catch (e) {
+                console.error(`[Game Bridge] ban record write failed (${e.status ?? 'n/a'}): ${e.message}`);
+                embed.addFields({ name: 'Ban record', value: `Not saved directly (${describeQueueFailure(e)}). Using the server queue instead.`, inline: false });
+            }
+        }
 
         // Warrants are written straight into the game's saved warrant database, so they don't depend on
         // a server being online or the player being in one.
