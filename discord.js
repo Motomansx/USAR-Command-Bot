@@ -325,6 +325,24 @@ async function clearWarrantFromDatabase(userId) {
     return existed;
 }
 
+// ───────── Roblox platform ban (user restrictions) ─────────
+// Lifts a ban that was put on Roblox's own ban list (Players:BanAsync). Needs the API key permission
+// "user-restrictions": universe.user-restriction:read + universe.user-restriction:write for Game Demo.
+async function liftRobloxBan(userId) {
+    const url = `https://apis.roblox.com/cloud/v2/universes/${UNIVERSE_ID}/user-restrictions/${userId}?updateMask=gameJoinRestriction`;
+    const res = await fetch(url, {
+        method: 'PATCH',
+        headers: { 'x-api-key': API_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gameJoinRestriction: { active: false } }),
+    });
+    if (!res.ok) {
+        const detail = (await res.text().catch(() => '')).slice(0, 200);
+        const err = new Error(`Roblox ${res.status}: ${detail || res.statusText}`);
+        err.status = res.status;
+        throw err;
+    }
+}
+
 // ───────── Ban records (same format the game's BanService uses) ─────────
 const BAN_STORE = 'GameBans_v1';
 const BAN_UNITS = { S: 1, MIN: 60, H: 3600, D: 86400, W: 604800, M: 2592000, MO: 2592000, Y: 31536000 };
@@ -454,6 +472,17 @@ async function handleGameCommand(interaction, { logChannel } = {}) {
                 const r = await saveBanRecord(payload.userId, action, reason, interaction.user.username, payload.duration);
                 payload.direct = true;
                 embed.addFields({ name: 'Ban record', value: r, inline: false });
+                if (action === 'unban') {
+                    try {
+                        await liftRobloxBan(payload.userId);
+                        embed.addFields({ name: 'Roblox ban list', value: 'Cleared (if they were on it)', inline: false });
+                    } catch (e) {
+                        console.error(`[Game Bridge] Roblox ban list unban failed: ${e.message}`);
+                        embed.addFields({ name: 'Roblox ban list', value: e.status === 403 || e.status === 401
+                            ? 'Not cleared: add **user-restrictions** (read + write) for Game Demo to the API key'
+                            : `Not cleared: ${e.message.slice(0, 150)}`, inline: false });
+                    }
+                }
             } catch (e) {
                 console.error(`[Game Bridge] ban record write failed (${e.status ?? 'n/a'}): ${e.message}`);
                 embed.addFields({ name: 'Ban record', value: `Not saved directly (${describeQueueFailure(e)}). Using the server queue instead.`, inline: false });
